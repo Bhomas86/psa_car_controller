@@ -44,6 +44,9 @@ class ChargeControl:
         self.retry_count += 1
         sleep(ChargeControl.MQTT_TIMEOUT)
         vehicle_status = self.psacc.get_vehicle_info(self.vin)
+        if vehicle_status is None:
+            logger.warning("Charge acknowledgement unavailable")
+            return False
         status = vehicle_status.get_energy('Electric').charging.status
         if status in (FINISHED, DISCONNECTED):
             logger.warning("Car state isn't compatible with charging %s", status)
@@ -80,7 +83,9 @@ class ChargeControl:
     def process(self):
         now = datetime.now()
         try:
-            vehicle_status = self.psacc.vehicles_list.get_car_by_vin(self.vin).get_status()
+            vehicle_status = self.psacc.vehicles_list.get_car_by_vin(self.vin).status
+            if vehicle_status is None:
+                return
             status = vehicle_status.get_energy('Electric').charging.status
             level = vehicle_status.get_energy('Electric').level
             has_threshold = self.percentage_threshold < 100

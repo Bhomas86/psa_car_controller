@@ -1,5 +1,6 @@
 import json
 import threading
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from json import JSONEncoder
 from hashlib import md5
@@ -7,6 +8,7 @@ from sqlite3.dbapi2 import IntegrityError
 
 from oauth2_client.credentials_manager import ServiceInformation
 from urllib3.exceptions import HTTPError
+from urllib3.util.retry import Retry
 
 from psa_car_controller.psa.connected_car_api.api.vehicles_api import VehiclesApi
 from psa_car_controller.psa.connected_car_api.rest import ApiException
@@ -22,6 +24,9 @@ from psa_car_controller.psa.constants import realm_info, AUTHORIZE_SERVICE
 from .abrp import Abrp
 from psa_car_controller.psacc.repository.db import Database
 from psa_car_controller.common.mylogger import CustomLogger
+
+STATUS_TIMEOUT = 20
+STATUS_RETRY_DELAY = 30
 
 SCOPE = ['openid profile']
 CARS_FILE = "cars.json"
@@ -71,6 +76,8 @@ class PSAClient:
         self.set_proxies(proxies)
         self.config_file = DEFAULT_CONFIG_FILENAME
         Ecomix.co2_signal_key = co2_signal_api
+        self._status_locks = {}
+        self._status_retry_at = {}
         self.refresh_thread: threading.Timer = None
         remote_credentials = RemoteCredentials(remote_refresh_token)
         remote_credentials.update_callbacks.append(self.save_config)
@@ -97,25 +104,42 @@ class PSAClient:
         self.manager.proxies = proxies
 
     def get_vehicle_info(self, vin, cache=False):
-        res = None
         car = self.vehicles_list.get_car_by_vin(vin)
-        if cache and car.status is not None:
-            res = car.status
-        else:
-            for _ in range(0, 2):
-                try:
-                    res = self.api().get_vehicle_status(car.vehicle_id)
-                    if res is not None:
-                        car.status = res
-                        # a new status wipes anything mqtt filled in, so put it back
-                        self.remote_client.apply_lock_state(car)
-                        if self._record_enabled:
-                            self.record_info(car)
-                        return res
-                except (ApiException, HTTPError) as ex:
-                    logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
-            car.status = res
-        return res
+        if car is None:
+            return None
+        cached = car.status
+        if cache and cached is not None:
+            return cached
+
+        lock = self._status_locks.setdefault(car.vin, threading.Lock())
+        if not lock.acquire(blocking=False):
+            # Do not queue another live request or pass stale data to charge control.
+            return None
+        try:
+            if monotonic() < self._status_retry_at.get(car.vin, 0):
+                return None
+            return self._fetch_vehicle_status(car)
+        finally:
+            lock.release()
+
+    def _fetch_vehicle_status(self, car):
+        api = self.api()
+        # This client and its pool are dedicated to this status request.
+        api.api_client.rest_client.pool_manager.connection_pool_kw["retries"] = Retry(total=1)
+        try:
+            status = api.get_vehicle_status(car.vehicle_id, _request_timeout=STATUS_TIMEOUT)
+        except (ApiException, HTTPError) as exc:
+            logger.warning("Vehicle status unavailable (%s)", type(exc).__name__)
+            status = None
+        car.status = status
+        if status is None:
+            self._status_retry_at[car.vin] = monotonic() + STATUS_RETRY_DELAY
+            return None
+        self._status_retry_at.pop(car.vin, None)
+        self.remote_client.apply_lock_state(car)
+        if self._record_enabled:
+            self.record_info(car)
+        return status
 
     def __refresh_vehicle_info(self):
         if self.info_refresh_rate is not None:
@@ -150,6 +174,8 @@ class PSAClient:
 
     def get_charge_status(self, vin):
         data = self.get_vehicle_info(vin)
+        if data is None:
+            return None
         status = data.get_energy('Electric').charging.status
         return status
 
