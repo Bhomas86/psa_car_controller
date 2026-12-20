@@ -30,6 +30,9 @@ MQTT_SERVER = "mwa.mpsa.com"
 MQTT_RESP_TOPIC = "psa/RemoteServices/to/cid/"
 MQTT_EVENT_TOPIC = "psa/RemoteServices/events/MPHRTServices/"
 MQTT_TOKEN_TTL = 890
+# Both remote token grants can rotate credentials. Give the server time to
+# respond, without replaying a POST whose outcome is unknown.
+REMOTE_TOKEN_TIMEOUT = 30
 # minimum delay between two remote token refresh attempts: the broker closes the socket without
 # CONNACK when the access token is expired, and paho reconnects at least every
 # MAX_REFRESH_DELAY seconds, so refreshing on every disconnect would burn the
@@ -180,6 +183,7 @@ class RemoteClient:
                 self.mqtt_client.loop_start()
                 self.__keep_mqtt()
                 return self.mqtt_client.is_connected()
+        self.mqtt_client = None
         logger.error("Can't configure MQTT Client")
         return False
 
@@ -209,6 +213,9 @@ class RemoteClient:
         return msg
 
     def publish(self, mqtt_request: MQTTRequest, store=True) -> bool:
+        if self.mqtt_client is None:
+            logger.warning("MQTT not initialized; no remote command sent")
+            return False
         if not self._refresh_remote_token():
             logger.error("Can't publish %s: remote token refresh failed", mqtt_request.topic)
             return False
@@ -240,6 +247,7 @@ class RemoteClient:
                     logger.debug("remote token refreshed %.0fs ago, skipping forced refresh",
                                  since_last_refresh)
                     return True
+            grant = "access token"
             try:
                 if not self.manager.refresh_token_now():
                     logger.error("Can't refresh remote token: access token refresh failed")
@@ -247,21 +255,26 @@ class RemoteClient:
                 if bad_remote_token:
                     logger.warning("remote_refresh_token isn't defined")
                 else:
+                    grant = "remote refresh token"
                     res = self.manager.post(REMOTE_URL + self.account_info.client_id,
                                             json={"grant_type": "refresh_token",
                                                   "refresh_token": self.remoteCredentials.refresh_token},
-                                            headers=self.headers, timeout=TIMEOUT_IN_S)
+                                            headers=self.headers, timeout=REMOTE_TOKEN_TIMEOUT)
+                    if res.status_code == 429 or res.status_code >= 500:
+                        logger.warning("Can't refresh remote token: HTTP %s; skipping OTP", res.status_code)
+                        return False
                     data = res.json()
-                    logger.debug("refresh_remote_token: %s", data)
                     if "access_token" in data:
                         self.remoteCredentials.access_token = data["access_token"]
                         bad_remote_token = False
                         if "refresh_token" in data:
                             self.remoteCredentials.refresh_token = data["refresh_token"]
                     else:
-                        logger.error("can't refresh_remote_token: %s\n Create a new one", data)
+                        logger.warning("Remote refresh grant rejected (HTTP %s); trying configured OTP",
+                                       res.status_code)
                         bad_remote_token = True
                 if bad_remote_token:
+                    grant = "remote OTP"
                     otp_code = self.get_otp_code()
                     self._get_remote_access_token(otp_code)
                 self.remote_token_last_update = datetime.now()
@@ -270,7 +283,10 @@ class RemoteClient:
             except RateLimitException as e:
                 logger.error("Can't refresh remote token please wait... %s", e)
                 return False
-            except (RequestException, KeyError, AttributeError, RemoteException, ConfigException):
+            except RequestException as exc:
+                logger.warning("Can't refresh remote token during %s (%s)", grant, type(exc).__name__)
+                return False
+            except (KeyError, AttributeError, RemoteException, ConfigException):
                 logger.exception("Can't refresh remote token, please redo otp procedure")
                 return False
 
@@ -304,13 +320,13 @@ class RemoteClient:
     def _get_remote_access_token(self, password):
         res = self.manager.post(REMOTE_URL + self.account_info.client_id,
                                 json={"grant_type": "password", "password": password},
-                                headers=self.headers, timeout=TIMEOUT_IN_S)
+                                headers=self.headers, timeout=REMOTE_TOKEN_TIMEOUT)
         data = res.json()
         try:
             self.remoteCredentials.access_token = data["access_token"]
             self.remoteCredentials.refresh_token = data["refresh_token"]
         except KeyError as e:
-            raise RemoteException("get_remote_access_token: bad response" + str(data)) from e
+            raise RemoteException(f"Remote OTP grant rejected (HTTP {res.status_code})") from e
         return res
 
     def horn(self, vin, count):

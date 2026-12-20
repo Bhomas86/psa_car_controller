@@ -25,7 +25,7 @@ from .abrp import Abrp
 from psa_car_controller.psacc.repository.db import Database
 from psa_car_controller.common.mylogger import CustomLogger
 
-STATUS_TIMEOUT = 20
+VEHICLE_REQUEST_TIMEOUT = 20
 STATUS_RETRY_DELAY = 30
 
 SCOPE = ['openid profile']
@@ -122,12 +122,15 @@ class PSAClient:
         finally:
             lock.release()
 
-    def _fetch_vehicle_status(self, car):
+    def _vehicle_api(self):
         api = self.api()
-        # This client and its pool are dedicated to this status request.
+        # This client and its pool are dedicated to the vehicle GET request.
         api.api_client.rest_client.pool_manager.connection_pool_kw["retries"] = Retry(total=1)
+        return api
+
+    def _fetch_vehicle_status(self, car):
         try:
-            status = api.get_vehicle_status(car.vehicle_id, _request_timeout=STATUS_TIMEOUT)
+            status = self._vehicle_api().get_vehicle_status(car.vehicle_id, _request_timeout=VEHICLE_REQUEST_TIMEOUT)
         except (ApiException, HTTPError) as exc:
             logger.warning("Vehicle status unavailable (%s)", type(exc).__name__)
             status = None
@@ -164,12 +167,15 @@ class PSAClient:
 
     def get_vehicles(self):
         try:
-            res = self.api().get_vehicles_by_device()
+            res = self._vehicle_api().get_vehicles_by_device(_request_timeout=VEHICLE_REQUEST_TIMEOUT)
+            if res is None:
+                logger.warning("Vehicle list unavailable; using saved list")
+                return self.vehicles_list
             for vehicle in res.embedded.vehicles:
                 self.vehicles_list.add(Car(vehicle.vin, vehicle.id, vehicle.brand, vehicle.label))
             self.vehicles_list.save_cars()
-        except (ApiException, HTTPError):
-            logger.exception("get_vehicles:")
+        except (ApiException, HTTPError) as exc:
+            logger.warning("Vehicle list unavailable (%s); using saved list", type(exc).__name__)
         return self.vehicles_list
 
     def get_charge_status(self, vin):

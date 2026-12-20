@@ -81,6 +81,9 @@ class ChargeControl:
         return minutes_passed < scheduled_minute_of_day and scheduled_minute_of_day - minutes_passed < 30
 
     def process(self):
+        mqtt_client = self.psacc.remote_client.mqtt_client
+        if mqtt_client is None or not mqtt_client.is_connected():
+            return
         now = datetime.now()
         try:
             vehicle_status = self.psacc.vehicles_list.get_car_by_vin(self.vin).status
